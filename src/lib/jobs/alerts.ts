@@ -9,9 +9,19 @@ import {
   readUnsentAlerts,
   recordAlerts,
 } from "@/db/alerts";
+import { latestRunWithStat, readLastSuccessAt } from "@/db/job-runs";
+import { staleClassificationHours } from "@/lib/alerts/classification-health";
 import { decideAlerts } from "@/lib/alerts/decide";
 import { digestDue } from "@/lib/alerts/digest-time";
-import { alertEvidence, digestMessage, DiscordError, postDiscord, waveMessage, type AlertEvidence } from "@/lib/alerts/discord";
+import {
+  alertEvidence,
+  classificationWarningMessage,
+  digestMessage,
+  DiscordError,
+  postDiscord,
+  waveMessage,
+  type AlertEvidence,
+} from "@/lib/alerts/discord";
 import { trackedGameKeys } from "@/lib/alerts/keys";
 import type { Breakout } from "@/lib/alerts/types";
 import { ALERT_CONFIG, JOB_CONFIG } from "@/lib/config";
@@ -29,7 +39,8 @@ const hourMs = 60 * 60 * 1000;
 
 // Records the alerts the breakouts call for, then sends them: each wave on its own right away, the first breakouts in
 // one digest once per local day. An alert is recorded before it is sent and marked sent after its post succeeded, so a
-// failed post leaves it for the next run.
+// failed post leaves it for the next run. Last, it warns when the classify job stopped succeeding: its games then reach
+// the decision without a format, and the alerts dry up while every run still succeeds.
 export function createAlertsJob(dependencies: AlertsDependencies): JobDefinition {
   const config = JOB_CONFIG.alerts;
   const post = dependencies.post ?? postDiscord;
@@ -87,9 +98,12 @@ export function createAlertsJob(dependencies: AlertsDependencies): JobDefinition
       }
 
       const unsent = await readUnsentAlerts(db);
+      const classifiedAt = await readLastSuccessAt(db, "classify");
+      const staleHours = staleClassificationHours(now, classifiedAt);
       const webhookUrl = dependencies.webhookUrl();
       let sent = 0;
       let failedPosts = 0;
+      let classificationWarning: "sent" | "failed" | null = null;
       if (webhookUrl) {
         // The message is built inside the try: a bad stored evidence degrades the run like a failed post. After the
         // first failure the rest of the run stays unsent, so a backlog after a long outage does not hammer Discord or
@@ -116,6 +130,23 @@ export function createAlertsJob(dependencies: AlertsDependencies): JobDefinition
         if (!stopped && firstBreakouts.length > 0 && digestDue(now, await readLastSentAt(db, "first_breakout"))) {
           await attempt(() => digestMessage(firstBreakouts.map((alert) => alert.evidence as AlertEvidence)), firstBreakouts);
         }
+        if (!stopped && classifiedAt !== null && staleHours !== null) {
+          // The run that sent the last warning is found by its stat. A run starts a few milliseconds off its slot, so
+          // the window is half an interval short: the warning repeats at the same hour, not one run later each time.
+          const since = new Date(
+            now.getTime() - ALERT_CONFIG.classificationWarningRepeatHours * hourMs + (config.intervalMinutes / 2) * 60_000,
+          );
+          if ((await latestRunWithStat(db, "alerts", since, "classificationWarning", { value: "sent" })) === null) {
+            try {
+              await post(webhookUrl, classificationWarningMessage(classifiedAt, now));
+              classificationWarning = "sent";
+            } catch (error) {
+              failedPosts += 1;
+              classificationWarning = "failed";
+              logger.error("The classification warning was not sent", { kind: error instanceof DiscordError ? "discord" : "unexpected" });
+            }
+          }
+        }
       }
 
       const unsentAtEnd = unsent.length - sent;
@@ -129,6 +160,9 @@ export function createAlertsJob(dependencies: AlertsDependencies): JobDefinition
           waves: decisions.filter((decision) => decision.kind === "wave").length,
           sent,
           unsent: unsentAtEnd,
+          // Null while the classify job succeeds; the warning is "sent" or "failed" in the run that tried it.
+          classificationStaleHours: staleHours,
+          classificationWarning,
         },
       };
     },

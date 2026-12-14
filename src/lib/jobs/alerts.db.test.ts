@@ -1,15 +1,18 @@
+import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { readUnsentAlerts } from "@/db/alerts";
 import { insertSubmittingBatch, markBatchSubmitted, storeBatchResults } from "@/db/classifications";
 import { upsertGameDetails } from "@/db/games";
+import { finishJobRun, startJobRun } from "@/db/job-runs";
 import { writeGameObservations } from "@/db/observations";
-import { alerts, classificationBatches, censusObservations, gameDailyLegacy, gameObservations, games, places, voteObservations } from "@/db/schema";
+import { alerts, classificationBatches, censusObservations, gameDailyLegacy, gameObservations, games, jobRuns, places, voteObservations } from "@/db/schema";
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "@/db/test-database";
 import type { DiscordMessage } from "@/lib/alerts/discord";
 import { hasStat, WATCHED_STATS } from "@/lib/status-report";
 import { gameDetail } from "@/test/fixtures";
 import { type AlertsDependencies, createAlertsJob } from "./alerts";
+import type { JobName, JobStatus } from "./types";
 
 const at = (value: string) => new Date(value);
 const batchId = "00000000-0000-4000-8000-0000000000b1";
@@ -36,6 +39,7 @@ describe.skipIf(!hasTestDatabase)("alerts job", () => {
     attempts = 0;
     url = webhook;
     await database.db.delete(alerts);
+    await database.db.delete(jobRuns);
     await database.db.delete(classificationBatches);
     await database.db.delete(gameObservations);
     await database.db.delete(censusObservations);
@@ -240,5 +244,89 @@ describe.skipIf(!hasTestDatabase)("alerts job", () => {
     const next = await run("2026-03-10T16:30:00Z");
     expect(next.status).toBe("success");
     expect(next.stats).toMatchObject({ sent: 4, unsent: 0 });
+  });
+
+  describe("when the classify job stops succeeding", () => {
+    // What the runner stores around a run: the job reads the classify job's runs and its own earlier stats there.
+    async function recorded(job: JobName, startedAt: string, status: Exclude<JobStatus, "running">, stats: Record<string, unknown> = {}) {
+      const id = randomUUID();
+      const date = at(startedAt);
+      await startJobRun(database.db, { id, job, slot: date, startedAt: date });
+      await finishJobRun(database.db, id, { status, finishedAt: date, durationMs: 0, stats });
+    }
+
+    async function runRecorded(now: string) {
+      const result = await run(now);
+      await recorded("alerts", now, result.status, result.stats);
+      return result;
+    }
+
+    it("warns once the last success is six hours old, stays silent the next hour and warns again a day later", async () => {
+      await recorded("classify", "2026-03-10T04:46:30Z", "success");
+      await recorded("classify", "2026-03-10T05:46:30Z", "failed");
+      // 5 hours and 10 minutes after the last success: not yet.
+      const early = await runRecorded("2026-03-10T09:56:30Z");
+      expect(early.stats).toMatchObject({ classificationStaleHours: null, classificationWarning: null });
+      expect(posted).toHaveLength(0);
+
+      const first = await runRecorded("2026-03-10T10:56:30Z");
+      expect(first.stats).toMatchObject({ classificationStaleHours: 6, classificationWarning: "sent" });
+      expect(first.status).toBe("success");
+      expect(posted).toHaveLength(1);
+      expect(posted[0].url).toBe(webhook);
+      expect(posted[0].message.content).toContain("Classification");
+      expect(posted[0].message.embeds).toEqual([]);
+
+      const nextHour = await runRecorded("2026-03-10T11:56:30Z");
+      expect(nextHour.stats).toMatchObject({ classificationStaleHours: 7, classificationWarning: null });
+      expect(posted).toHaveLength(1);
+
+      const dayLater = await runRecorded("2026-03-11T10:56:30Z");
+      expect(dayLater.stats).toMatchObject({ classificationStaleHours: 30, classificationWarning: "sent" });
+      expect(posted).toHaveLength(2);
+    });
+
+    it("stays silent while the classify job succeeds, whatever failed in between", async () => {
+      await recorded("classify", "2026-03-10T04:46:30Z", "success");
+      await recorded("classify", "2026-03-10T09:46:30Z", "failed");
+      await recorded("classify", "2026-03-10T10:46:30Z", "success");
+      const result = await runRecorded("2026-03-10T10:56:30Z");
+      expect(result.stats).toMatchObject({ classificationStaleHours: null, classificationWarning: null });
+      expect(posted).toHaveLength(0);
+    });
+
+    it("degrades when the warning cannot be posted and sends it on the next run", async () => {
+      await recorded("classify", "2026-03-10T04:46:30Z", "success");
+      failing = true;
+      const failed = await runRecorded("2026-03-10T10:56:30Z");
+      expect(failed.status).toBe("degraded");
+      expect(failed.stats).toMatchObject({ classificationWarning: "failed" });
+      expect(JSON.stringify(failed.stats)).not.toContain("secret-token");
+
+      failing = false;
+      const sent = await runRecorded("2026-03-10T11:56:30Z");
+      expect(sent.status).toBe("success");
+      expect(sent.stats).toMatchObject({ classificationWarning: "sent" });
+      expect(posted).toHaveLength(1);
+    });
+
+    it("does not try the warning after an alert of the same run failed to post", async () => {
+      await recorded("classify", "2026-03-10T04:46:30Z", "success");
+      await breakout(1, "2026-03-10T10:00:00Z", "a");
+      await breakout(2, "2026-03-10T12:00:00Z", "a");
+      await breakout(3, "2026-03-10T14:00:00Z", "a");
+      failing = true;
+      const result = await runRecorded("2026-03-10T15:30:00Z");
+      expect(attempts).toBe(1);
+      expect(result.stats).toMatchObject({ classificationStaleHours: 10, classificationWarning: null });
+    });
+
+    it("reports the stale hours without a webhook URL and posts nothing", async () => {
+      await recorded("classify", "2026-03-10T04:46:30Z", "success");
+      url = undefined;
+      const result = await runRecorded("2026-03-10T10:56:30Z");
+      expect(result.stats).toMatchObject({ classificationStaleHours: 6, classificationWarning: null });
+      expect(attempts).toBe(0);
+    });
   });
 });

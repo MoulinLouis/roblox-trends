@@ -383,6 +383,13 @@ export const ALERT_CONFIG = {
   digestMaximumGames: 10,
   // Per pattern key, the tracked games created in this many last days are counted on the alert card.
   recentGamesDays: 14,
+  // The classify job runs every hour. Once its last successful run is this old, new games reach the alerts without a
+  // format and are judged on their title words alone, which almost never makes an alert: the alerts job then warns
+  // the owner in Discord. From 2026-11-27 to 2026-12-14 the job failed on a refused API key, the alerts stopped
+  // within a week, and the alerts job kept reporting success.
+  classificationStaleHours: 6,
+  // While the classification stays stale, the warning is repeated after this long.
+  classificationWarningRepeatHours: 24,
   // A Discord webhook call is abandoned after this long.
   discordTimeoutMs: 10_000,
   // Discord's limits on one webhook message, all counted in UTF-16 code units (`string.length`): content, title,
