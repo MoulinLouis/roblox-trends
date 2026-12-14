@@ -71,3 +71,14 @@ export async function abandonStaleRuns(db: Database, job: JobName, olderThan: Da
     .returning({ id: jobRuns.id });
   return abandoned.length;
 }
+
+// The start of a job's latest fully successful run, or null when it never succeeded.
+export async function readLastSuccessAt(db: Database, job: JobName): Promise<Date | null> {
+  const [run] = await db
+    .select({ startedAt: jobRuns.startedAt })
+    .from(jobRuns)
+    .where(and(eq(jobRuns.job, job), eq(jobRuns.status, "success")))
+    .orderBy(desc(jobRuns.startedAt))
+    .limit(1);
+  return run?.startedAt ?? null;
+}

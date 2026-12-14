@@ -52,9 +52,10 @@ export const WATCHED_STATS: Partial<Record<JobName, { values: readonly string[];
   },
   // candidates are the breakouts inside the candidate window; firstBreakouts and waves count the decisions of the run;
   // sent counts the alerts marked sent in the run and unsent those still waiting at its end (no webhook, a failed post,
-  // or first breakouts waiting for the daily digest).
+  // or first breakouts waiting for the daily digest). classificationStaleHours is null while the classify job succeeds,
+  // and otherwise the hours since its last success: the alerts are then incomplete, and the job warns in Discord.
   alerts: {
-    values: ["candidates", "firstBreakouts", "waves", "sent", "unsent"],
+    values: ["candidates", "firstBreakouts", "waves", "sent", "unsent", "classificationStaleHours"],
   },
 };
 

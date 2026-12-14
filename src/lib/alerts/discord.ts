@@ -628,6 +628,22 @@ function retryAfter(body: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+// The warning sent while the classify job has not succeeded for classificationStaleHours: plain text, since there is
+// no game to show.
+export function classificationWarningMessage(lastSuccessAt: Date, now: Date): DiscordMessage {
+  const iso = lastSuccessAt.toISOString();
+  return {
+    content: truncate(
+      `⚠️ **Classification en panne** : dernière réussite ${ago(iso, now)} (${moment(iso)}). ` +
+        "Tant que ça dure, les nouveaux jeux n'ont pas de format et les alertes sont incomplètes. " +
+        "À vérifier sur le serveur : `radar status`.",
+      ALERT_CONFIG.discordContentCharacters,
+    ),
+    embeds: [],
+    allowed_mentions: { parse: [] },
+  };
+}
+
 // Posts the message to a Discord webhook. The thrown DiscordError describes the failure by kind and status only: the
 // underlying errors can embed the URL, so none of their text is copied.
 export async function postDiscord(

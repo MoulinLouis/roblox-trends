@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ALERT_CONFIG } from "../config";
 import {
   alertEvidence,
+  classificationWarningMessage,
   DiscordError,
   digestMessage,
   frenchLabel,
@@ -838,5 +839,21 @@ describe("postDiscord", () => {
 
   it("uses the configured timeout", () => {
     expect(ALERT_CONFIG.discordTimeoutMs).toBe(10_000);
+  });
+});
+
+describe("classificationWarningMessage", () => {
+  it("says in Paris time when the classification last succeeded and how long ago, without a card or a mention", () => {
+    const message = classificationWarningMessage(new Date("2026-11-27T21:46:32Z"), new Date("2026-12-14T11:56:30Z"));
+    // 21:46 UTC is 22:46 in Paris in winter; 16 days and 14 hours have passed.
+    expect(message.content).toContain("ven. 27 nov. à\u00a022\u00a0h\u00a046");
+    expect(message.content).toContain("il y a 16\u00a0j");
+    expect(message.embeds).toEqual([]);
+    expect(message.allowed_mentions).toEqual({ parse: [] });
+  });
+
+  it("counts a recent failure in hours", () => {
+    const message = classificationWarningMessage(new Date("2026-12-14T04:46:32Z"), new Date("2026-12-14T11:56:30Z"));
+    expect(message.content).toContain("il y a 7\u00a0h");
   });
 });

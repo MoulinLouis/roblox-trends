@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { JobName, JobStatus } from "@/lib/jobs/types";
-import { abandonStaleRuns, latestRunWithStat } from "./job-runs";
+import { abandonStaleRuns, latestRunWithStat, readLastSuccessAt } from "./job-runs";
 import { jobRuns } from "./schema";
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "./test-database";
 
@@ -26,6 +26,29 @@ describe.skipIf(!hasTestDatabase)("job runs", () => {
     await database.db.insert(jobRuns).values({ id, job: run.job, status: run.status, slot: startedAt, startedAt, stats: run.stats ?? {} });
     return id;
   }
+
+  describe("readLastSuccessAt", () => {
+    it("returns the start of the job's latest successful run", async () => {
+      await insertRun({ job: "classify", status: "success", startedAt: "2026-10-20T10:46:30Z" });
+      await insertRun({ job: "classify", status: "success", startedAt: "2026-10-20T12:46:30Z" });
+      await insertRun({ job: "classify", status: "success", startedAt: "2026-10-20T11:46:30Z" });
+      expect(await readLastSuccessAt(database.db, "classify")).toEqual(new Date("2026-10-20T12:46:30Z"));
+    });
+
+    it("ignores failed, degraded and running runs and the runs of other jobs", async () => {
+      await insertRun({ job: "classify", status: "success", startedAt: "2026-10-20T10:46:30Z" });
+      await insertRun({ job: "classify", status: "failed", startedAt: "2026-10-20T11:46:30Z" });
+      await insertRun({ job: "classify", status: "degraded", startedAt: "2026-10-20T12:46:30Z" });
+      await insertRun({ job: "classify", status: "running", startedAt: "2026-10-20T13:46:30Z" });
+      await insertRun({ job: "poll", status: "success", startedAt: "2026-10-20T14:00:20Z" });
+      expect(await readLastSuccessAt(database.db, "classify")).toEqual(new Date("2026-10-20T10:46:30Z"));
+    });
+
+    it("is null when the job never succeeded", async () => {
+      await insertRun({ job: "classify", status: "failed", startedAt: "2026-10-20T11:46:30Z" });
+      expect(await readLastSuccessAt(database.db, "classify")).toBeNull();
+    });
+  });
 
   describe("latestRunWithStat", () => {
     const since = new Date("2026-10-20T00:00:00Z");
