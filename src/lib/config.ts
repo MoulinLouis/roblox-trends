@@ -85,14 +85,19 @@ export const JOB_CONFIG = {
     deadlineMs: 7.5 * 60_000,
     batchSize: 50,
     // The active set (about 4,300 games on 2026-10-21, 9,768 on 2026-10-25 once explore promoted what it found) no
-    // longer fits one run. Each run requests the hot set, the first hotUniverses of the active set in priority order,
-    // then at most tailUniversesPerRun of the other games, the tail, furthest past their lane's refresh interval
-    // (never-requested games first): a game Roblox does not answer is retried once per interval, not on every run.
-    // The hot set goes first, so the deadline sheds tail games before any hot game.
-    // Hot 2,000 = 40 requests, plus tail 1,150 = 23 requests, gives 63 requests × 7 s ≈ 441 s, within the 450 s
-    // deadline.
+    // longer fits one run. Each run requests universesPerRun games: the hot set, the first hotUniverses of the active
+    // set in priority order, then as many of the other games, the tail, as fit, furthest past their lane's refresh
+    // interval (never-requested games first): a game Roblox does not answer is retried once per interval, not on every
+    // run. The hot set goes first, so the deadline sheds tail games before any hot game.
+    // 3,150 games = 63 requests × 7 s ≈ 441 s, within the 450 s deadline.
     hotUniverses: 2_000,
-    tailUniversesPerRun: 1_150,
+    universesPerRun: 3_150,
+    // Established hot games that census counts every 10 minutes are requested once an hour instead of on every run, a
+    // sixth of them in each run: poll adds only their visits, favorites and metadata. An hour, not the established
+    // lane's four, because rising_games compares the whole market hour by hour, and these games are most of its CCU. On
+    // 2026-12-29 they were 779 of the 2,000 hot games: the tail gets about 1,800 requests a run instead of 1,150.
+    // A multiple of intervalMinutes.
+    censusHotRefreshMinutes: 60,
     // How long a tail game waits between two requests. Young games, created within the Radar's widest age filter
     // (RADAR_CONFIG.ageOptionsDays), are the only ones the Radar lists, and their hourly readings date its crossings
     // and pair its weekday-safe growth. Census counts the CCU of nearly every established tail game every 10 minutes,
@@ -104,8 +109,10 @@ export const JOB_CONFIG = {
     // requests an hour, against 6,300–6,900 (1,150 a run, fewer when candidates take their place). One rotating tail
     // refreshed every game every 70 minutes. On 2026-11-23 it held 3,150 young, 1,934 quiet and 5,015 established
     // games: about 3,150 × 2 + 1,934 / 2 + 5,015 / 4 ≈ 8,520 an hour, down from 11,420 with the quiet games every
-    // 30 minutes, which had slowed the young lane to 50 minutes and the established one to 6–8 hours. When the tail
-    // outgrows the budget, every lane slows down in proportion.
+    // 30 minutes, which had slowed the young lane to 50 minutes and the established one to 6–8 hours. On 2026-12-29 it
+    // held 4,516 young, 3,597 quiet and 5,254 established games: about 12,140 an hour, for the 10,800 left once the
+    // established hot games are read hourly, against 6,900 before. When the tail outgrows the budget, every lane slows
+    // down in proportion.
     tailRefreshMinutes: { young: 30, quiet: 120, established: 240 },
     // Of the games requested (the hot set and the tail slice), not of the whole active set.
     minimumReturnedShare: 0.95,
