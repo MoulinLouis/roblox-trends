@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ActiveUniverse } from "@/db/active-set";
+import { EXTERNAL_REQUEST_CONFIG, JOB_CONFIG } from "@/lib/config";
 import { medianTailDetailsMinutes, medianTailDetailsMinutesByLane, planPollRun, type PollLimits, tailLane } from "./poll";
 
 const now = new Date("2026-10-20T14:07:00Z");
@@ -12,7 +13,8 @@ const young = new Date("2026-10-10T00:00:00Z");
 const established = new Date("2025-01-01T00:00:00Z");
 
 // Active games arrive highest priority first, as selectActiveUniverses returns them. A game's latest details request
-// is its details time unless a later request went unanswered. Games are young unless a test says otherwise.
+// is its details time unless a later request went unanswered. Games are young, and missing from the census, unless a test
+// says otherwise.
 function game(
   universeId: number,
   priority: number,
@@ -20,17 +22,25 @@ function game(
   lastDetailsRequestAt: Date | null = lastDetailsAt,
   robloxCreatedAt: Date = young,
 ): ActiveUniverse {
-  return { universeId, priority, robloxCreatedAt, lastDetailsAt, lastDetailsRequestAt };
+  return { universeId, priority, robloxCreatedAt, inCensus: false, lastDetailsAt, lastDetailsRequestAt };
+}
+
+function inCensus(item: ActiveUniverse): ActiveUniverse {
+  return { ...item, inCensus: true };
 }
 
 // A young tail game is due every 30 minutes, a quiet one (below 50 CCU) every 2 hours and an established one every 4
 // hours.
 const lanes = { youngMaximumAgeDays: 90, quietBelowCcu: 50 };
 
-function limits(hotUniverses: number, tailUniversesPerRun: number): PollLimits {
+// A run requests the hot set and `tailUniverses` more games. Runs start every 10 minutes, so a game due once an hour is
+// requested by one run of six.
+function limits(hotUniverses: number, tailUniverses: number): PollLimits {
   return {
     hotUniverses,
-    tailUniversesPerRun,
+    universesPerRun: hotUniverses + tailUniverses,
+    intervalMinutes: 10,
+    censusHotRefreshMinutes: 60,
     ...lanes,
     tailRefreshMinutes: { young: 30, quiet: 120, established: 240 },
   };
@@ -102,7 +112,7 @@ describe("planPollRun", () => {
 
   it("plans nothing for an empty active set", () => {
     const plan = planPollRun([], limits(2, 2), now);
-    expect(plan).toEqual({ hot: [], candidates: [], tail: [], tailRequested: [], requested: [] });
+    expect(plan).toEqual({ hot: [], hourly: [], hourlyRequested: [], candidates: [], tail: [], tailRequested: [], requested: [] });
   });
 
   it("requests the promotion candidates after the hot set, in place of as many tail games", () => {
@@ -170,6 +180,64 @@ describe("planPollRun", () => {
     const plan = planPollRun(active, limits(2, 2), now, candidates);
     expect(ids(plan.requested)).toEqual([1, 2, 50, 51]);
     expect(plan.tailRequested).toEqual([]);
+  });
+});
+
+describe("planPollRun with hot games that census counts", () => {
+  const sixRuns = Array.from({ length: 6 }, (_, index) => new Date(now.getTime() + index * 10 * 60_000));
+  const busy = (universeId: number, priority: number) => inCensus(game(universeId, priority, minutesAgo(0), minutesAgo(0), established));
+
+  it("requests an established one in exactly one run of the hour, whatever the hour", () => {
+    const active = [busy(1, 900), game(2, 800, minutesAgo(0))];
+    const runsWithIt = (runs: Date[]) => runs.filter((run) => ids(planPollRun(active, limits(2, 0), run).requested).includes(1));
+    expect(runsWithIt(sixRuns)).toHaveLength(1);
+    expect(runsWithIt(sixRuns.map((run) => new Date(run.getTime() + 60 * 60_000)))).toHaveLength(1);
+  });
+
+  it("keeps requesting the young ones, and the established ones census does not count, on every run", () => {
+    const active = [
+      inCensus(game(1, 900, minutesAgo(0))),
+      game(2, 800, minutesAgo(0), minutesAgo(0), established),
+      busy(3, 700),
+    ];
+    for (const run of sixRuns) expect(ids(planPollRun(active, limits(3, 0), run).hot)).toEqual([1, 2]);
+  });
+
+  it("spreads them over the runs of the hour", () => {
+    const active = [12, 13, 14, 15, 16, 17].map((universeId) => busy(universeId, 900));
+    const requested = sixRuns.map((run) => ids(planPollRun(active, limits(6, 0), run).hourlyRequested));
+    expect(requested.map((run) => run.length)).toEqual([1, 1, 1, 1, 1, 1]);
+    expect(requested.flat().sort()).toEqual([12, 13, 14, 15, 16, 17]);
+  });
+
+  it("gives the requests they leave to the tail, after the due ones and the candidates", () => {
+    const tail = [21, 22, 23, 24, 25, 26].map((universeId) => game(universeId, 100, minutesAgo(universeId)));
+    const active = [game(1, 950, minutesAgo(0)), busy(2, 900), busy(3, 800), ...tail];
+    // Three games of the hot set and one tail game a run. At most one of games 2 and 3 is due in the same run.
+    for (const run of sixRuns) {
+      const plan = planPollRun(active, limits(3, 1), run, [{ universeId: 50, playerCount: 8_000 }]);
+      const due = ids(plan.hourlyRequested);
+      expect(ids(plan.hourly)).toEqual([2, 3]);
+      expect(plan.requested).toHaveLength(4);
+      expect(ids(plan.requested).slice(0, 2 + due.length)).toEqual([1, ...due, 50]);
+      expect(ids(plan.tail)).toEqual([21, 22, 23, 24, 25, 26]);
+      expect(ids(plan.tailRequested)).toEqual([26, 25, 24, 23].slice(0, 2 - due.length));
+    }
+  });
+
+  it("leaves an established game below the hot set to the tail, counted by census or not", () => {
+    const plan = planPollRun([game(1, 900, minutesAgo(0)), busy(2, 100)], limits(1, 1), now);
+    expect(ids(plan.hourly)).toEqual([]);
+    expect(ids(plan.tail)).toEqual([2]);
+  });
+
+  it("has a refresh interval that holds a whole number of runs", () => {
+    expect(JOB_CONFIG.poll.censusHotRefreshMinutes % JOB_CONFIG.poll.intervalMinutes).toBe(0);
+  });
+
+  it("fits a full run in the deadline at the game details spacing", () => {
+    const batches = Math.ceil(JOB_CONFIG.poll.universesPerRun / JOB_CONFIG.poll.batchSize);
+    expect(batches * EXTERNAL_REQUEST_CONFIG.minimumIntervalByEndpoint["games.roblox.com/v1/games"]).toBeLessThanOrEqual(JOB_CONFIG.poll.deadlineMs);
   });
 });
 

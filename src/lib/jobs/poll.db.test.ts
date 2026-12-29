@@ -2,6 +2,8 @@ import { desc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { enqueueCandidates } from "@/db/candidates";
 import { upsertGameDetails } from "@/db/games";
+import { writeCensusObservations } from "@/db/observations";
+import { savePlaceResolution } from "@/db/places";
 import { discoveryCandidates, discoverySources, gameObservations, games, jobRuns } from "@/db/schema";
 import { createTestDatabase, hasTestDatabase, type TestDatabase } from "@/db/test-database";
 import { HttpError } from "@/lib/api/http";
@@ -90,6 +92,8 @@ describe.skipIf(!hasTestDatabase)("poll job", () => {
         "candidatesUnanswered",
         "failedBatches",
         "hot",
+        "hourly",
+        "hourlyRequested",
         "http",
         "medianTailDetailsMinutes",
         "metadataChanges",
@@ -158,7 +162,7 @@ describe.skipIf(!hasTestDatabase)("poll job", () => {
         },
         clock: () => clockMs,
         hotUniverses: JOB_CONFIG.poll.batchSize,
-        tailUniversesPerRun: 10,
+        universesPerRun: JOB_CONFIG.poll.batchSize + 10,
       });
       expect(await executeJob(job, database.db, now)).toBe("degraded");
       expect(await observedUniverses()).toEqual(firstBatch);
@@ -306,7 +310,10 @@ describe.skipIf(!hasTestDatabase)("poll job", () => {
       [206, 400],
     ]);
     const minutesBefore = (minutes: number) => new Date(now.getTime() - minutes * 60_000);
+    const longAgo = new Date("2025-01-01T00:00:00Z");
     let requests: number[][];
+    // The games Roblox answers with an old creation date; the others are young.
+    let established: Set<number>;
 
     // Roblox answers for every requested game except the unanswered ones.
     function rotatingJob(unanswered: readonly number[] = [], hotUniverses = 2) {
@@ -317,11 +324,11 @@ describe.skipIf(!hasTestDatabase)("poll job", () => {
             return ids
               .map(Number)
               .filter((id) => !unanswered.includes(id))
-              .map((id) => gameDetail(id, { playing: playing.get(id) }));
+              .map((id) => gameDetail(id, { playing: playing.get(id), ...(established.has(id) ? { created: longAgo } : {}) }));
           },
         },
         hotUniverses,
-        tailUniversesPerRun: 2,
+        universesPerRun: hotUniverses + 2,
       });
     }
 
@@ -339,6 +346,7 @@ describe.skipIf(!hasTestDatabase)("poll job", () => {
 
     beforeEach(async () => {
       requests = [];
+      established = new Set();
       await database.db.delete(gameObservations);
       await database.db.delete(jobRuns);
       await database.db.delete(games);
@@ -369,6 +377,8 @@ describe.skipIf(!hasTestDatabase)("poll job", () => {
       expect(run.stats).toMatchObject({
         active: 6,
         hot: 2,
+        hourly: 0,
+        hourlyRequested: 0,
         tail: 4,
         youngTail: 4,
         // Game 205 has no reading at all, so its priority is 0: it is quiet.
@@ -398,11 +408,35 @@ describe.skipIf(!hasTestDatabase)("poll job", () => {
       expect(run.stats).toMatchObject({ tail: 5, youngTail: 5, quietTail: 2 });
     });
 
+    it("reads an established hot game that census counts once an hour, and more tail games in the other runs", async () => {
+      const runs = Array.from({ length: 6 }, (_, index) => new Date(now.getTime() + index * 10 * 60_000));
+      established.add(201);
+      await upsertGameDetails(database.db, [gameDetail(201, { playing: 900, created: longAgo })], now);
+      await savePlaceResolution(database.db, { placeId: 2010, universeId: 201, resolvedAt: now, error: null });
+      await writeCensusObservations(database.db, runs.map((observedAt) => ({ placeId: 2010, observedAt, ccu: 900 })));
+      for (const run of runs) expect(await executeJob(rotatingJob(), database.db, run)).toBe("success");
+      expect(requests.filter((ids) => ids.includes(201))).toHaveLength(1);
+      expect(requests.filter((ids) => ids.includes(202))).toHaveLength(6);
+      expect(requests.map((ids) => ids.length)).toEqual([4, 4, 4, 4, 4, 4]);
+      const stored = await database.db.select().from(jobRuns).orderBy(jobRuns.startedAt);
+      expect(stored.map((run) => run.stats)).toEqual(
+        requests.map((ids) =>
+          expect.objectContaining({
+            hot: 1,
+            hourly: 1,
+            hourlyRequested: ids.includes(201) ? 1 : 0,
+            tailRequested: ids.includes(201) ? 2 : 3,
+            requested: 4,
+          }),
+        ),
+      );
+    });
+
     it("degrades a run when a requested game is missing", async () => {
       const job = createPollJob({
         roblox: { getGameDetails: async (ids) => ids.slice(1).map((id) => gameDetail(Number(id), { playing: playing.get(Number(id)) })) },
         hotUniverses: 2,
-        tailUniversesPerRun: 2,
+        universesPerRun: 4,
       });
       expect(await executeJob(job, database.db, now)).toBe("degraded");
     });

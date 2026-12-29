@@ -41,6 +41,7 @@ describe.skipIf(!hasTestDatabase)("selectActiveUniverses", () => {
       { universeId: 6, observedAt: new Date("2026-10-18T09:00:00Z"), ccu: 900, visits: 1, favorites: 1 },
       { universeId: 10, observedAt: new Date("2026-10-19T14:30:00Z"), ccu: 300, visits: 1, favorites: 1 },
     ]);
+    await savePlaceResolution(database.db, { placeId: 111, universeId: 1, resolvedAt: now, error: null });
     await savePlaceResolution(database.db, { placeId: 333, universeId: 3, resolvedAt: now, error: null });
     await savePlaceResolution(database.db, { placeId: 555, universeId: 5, resolvedAt: now, error: null });
     await savePlaceResolution(database.db, { placeId: 1212, universeId: 12, resolvedAt: now, error: null });
@@ -48,6 +49,8 @@ describe.skipIf(!hasTestDatabase)("selectActiveUniverses", () => {
       { placeId: 333, observedAt: new Date("2026-10-20T13:50:00Z"), ccu: 120 },
       { placeId: 1212, observedAt: new Date("2026-10-20T13:50:00Z"), ccu: 49 },
       { placeId: 555, observedAt: new Date("2026-10-20T13:00:00Z"), ccu: 500 },
+      // Game 1 left the census list more than 30 minutes ago.
+      { placeId: 111, observedAt: new Date("2026-10-20T13:20:00Z"), ccu: 5_000 },
     ]);
     // Details ages for the poll rotation, without changing priorities: game 2's priority comes from its hourly peak
     // and game 3's from the census, so neither depends on its stored CCU.
@@ -64,23 +67,26 @@ describe.skipIf(!hasTestDatabase)("selectActiveUniverses", () => {
 
   // lastDetailsAt is when the game's details were last stored (games.last_ccu_at); null when they never were.
   // lastDetailsRequestAt is the later of that and games.details_attempted_at; null when neither is set.
-  // robloxCreatedAt is the Roblox creation date, which sets the game's poll lane.
+  // robloxCreatedAt is the Roblox creation date, which sets the game's poll lane. inCensus says whether Rolimon's listed
+  // one of its places in the last 30 minutes.
   const expected = [
-    { universeId: 1, priority: 5_000, robloxCreatedAt: old, lastDetailsAt: now, lastDetailsRequestAt: now },
+    { universeId: 1, priority: 5_000, robloxCreatedAt: old, inCensus: false, lastDetailsAt: now, lastDetailsRequestAt: now },
     {
       universeId: 2,
       priority: 800,
       robloxCreatedAt: old,
+      inCensus: false,
       lastDetailsAt: new Date("2026-10-20T09:00:00Z"),
       lastDetailsRequestAt: new Date("2026-10-20T13:00:00Z"),
     },
-    { universeId: 10, priority: 300, robloxCreatedAt: old, lastDetailsAt: now, lastDetailsRequestAt: now },
-    { universeId: 3, priority: 120, robloxCreatedAt: old, lastDetailsAt: null, lastDetailsRequestAt: null },
-    { universeId: 11, priority: 50, robloxCreatedAt: old, lastDetailsAt: now, lastDetailsRequestAt: now },
+    { universeId: 10, priority: 300, robloxCreatedAt: old, inCensus: false, lastDetailsAt: now, lastDetailsRequestAt: now },
+    { universeId: 3, priority: 120, robloxCreatedAt: old, inCensus: true, lastDetailsAt: null, lastDetailsRequestAt: null },
+    { universeId: 11, priority: 50, robloxCreatedAt: old, inCensus: false, lastDetailsAt: now, lastDetailsRequestAt: now },
     {
       universeId: 4,
       priority: 10,
       robloxCreatedAt: new Date("2026-10-10T00:00:00Z"),
+      inCensus: false,
       lastDetailsAt: now,
       lastDetailsRequestAt: now,
     },
@@ -88,6 +94,7 @@ describe.skipIf(!hasTestDatabase)("selectActiveUniverses", () => {
       universeId: 9,
       priority: 0,
       robloxCreatedAt: new Date("2026-09-15T00:00:00Z"),
+      inCensus: false,
       lastDetailsAt: now,
       lastDetailsRequestAt: now,
     },

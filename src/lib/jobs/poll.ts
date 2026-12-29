@@ -17,13 +17,17 @@ export interface PollDependencies {
   clock?: () => number;
   // Tests plan smaller runs; production takes JOB_CONFIG.poll.
   hotUniverses?: number;
-  tailUniversesPerRun?: number;
+  universesPerRun?: number;
   candidatesPerRun?: number;
 }
 
 export interface PollLimits {
   hotUniverses: number;
-  tailUniversesPerRun: number;
+  // Every game a run requests: the hot games due, the candidates, then as many tail games as fit.
+  universesPerRun: number;
+  // The time between two runs, and between two requests of an established hot game that census counts.
+  intervalMinutes: number;
+  censusHotRefreshMinutes: number;
   // A tail game created within this many days is young; the others are established.
   youngMaximumAgeDays: number;
   // A young tail game whose priority is below this is quiet: it had no reading at this CCU in the active set's lookback.
@@ -39,23 +43,30 @@ export const TAIL_LANES: readonly TailLane[] = ["young", "quiet", "established"]
 type LaneLimits = Pick<PollLimits, "youngMaximumAgeDays" | "quietBelowCcu">;
 
 // A game the run requests: an active game, or a promotion candidate that `games` does not hold yet.
-export type PlannedUniverse = Omit<ActiveUniverse, "robloxCreatedAt">;
+export type PlannedUniverse = Omit<ActiveUniverse, "robloxCreatedAt" | "inCensus">;
 
 export interface PollPlan {
-  // The first games of the active set, in priority order: requested on every run.
+  // The first hotUniverses games of the active set, in priority order: requested on every run, except the hourly ones.
   hot: ActiveUniverse[];
+  // The established ones among them that census counts: each is requested by one run of the hour.
+  hourly: ActiveUniverse[];
+  // The hourly games requested this run.
+  hourlyRequested: ActiveUniverse[];
   // Untracked universes from the promotion queue, busiest first, with the CCU their discovery listed as priority.
   candidates: PlannedUniverse[];
   // Every other active game.
   tail: ActiveUniverse[];
   // The tail games requested this run, furthest past their lane's refresh interval first.
   tailRequested: ActiveUniverse[];
-  // The hot set, the candidates, then the tail slice: the deadline sheds the end of this order first.
+  // The hot games, the hourly ones due, the candidates, then the tail slice: the deadline sheds the end of this order
+  // first.
   requested: PlannedUniverse[];
 }
 
 // The active set holds more games than one run can request within the game details limit. The hot set is requested
-// on every run; the tail rotates, since every game requested moves behind the others: a game polled gets fresh
+// on every run, except its established games that census counts every 10 minutes: poll adds only their visits, favorites
+// and metadata, so each is read once an hour, always in the same run of the hour, which keeps one reading in each of its
+// game_hourly buckets (rising_games compares the market hour by hour). Their requests go to the tail. The tail rotates, since every game requested moves behind the others: a game polled gets fresh
 // details, and a game Roblox does not answer gets a new request time, so it is retried once per interval. Young, quiet
 // and established tail games wait their own lane's interval: each run requests the games furthest past it, so when the
 // tail outgrows the budget every lane slows down in proportion. Candidates take the place of as many tail games, so
@@ -66,9 +77,16 @@ export function planPollRun(
   now: Date,
   promotionCandidates: readonly PromotionCandidate[] = [],
 ): PollPlan {
-  const hot = active.slice(0, limits.hotUniverses);
+  const busiest = active.slice(0, limits.hotUniverses);
   const tail = active.slice(limits.hotUniverses);
-  const candidates = promotionCandidates.slice(0, limits.tailUniversesPerRun).map((candidate) => ({
+  const isHourly = (game: ActiveUniverse) => game.inCensus && tailLane(game, now, limits) === "established";
+  const hot = busiest.filter((game) => !isHourly(game));
+  const hourly = busiest.filter(isHourly);
+  const run = Math.floor(now.getTime() / (limits.intervalMinutes * 60_000));
+  const runsPerRefresh = limits.censusHotRefreshMinutes / limits.intervalMinutes;
+  const hourlyRequested = hourly.filter((game) => (run + game.universeId) % runsPerRefresh === 0);
+  const remaining = Math.max(0, limits.universesPerRun - hot.length - hourlyRequested.length);
+  const candidates = promotionCandidates.slice(0, remaining).map((candidate) => ({
     universeId: candidate.universeId,
     priority: candidate.playerCount,
     lastDetailsAt: null,
@@ -79,9 +97,17 @@ export function planPollRun(
     .sort((left, right) =>
       left.overdue === right.overdue ? left.game.universeId - right.game.universeId : left.overdue > right.overdue ? -1 : 1,
     )
-    .slice(0, limits.tailUniversesPerRun - candidates.length)
+    .slice(0, remaining - candidates.length)
     .map(({ game }) => game);
-  return { hot, candidates, tail, tailRequested, requested: [...hot, ...candidates, ...tailRequested] };
+  return {
+    hot,
+    hourly,
+    hourlyRequested,
+    candidates,
+    tail,
+    tailRequested,
+    requested: [...hot, ...hourlyRequested, ...candidates, ...tailRequested],
+  };
 }
 
 // Young when created less than youngMaximumAgeDays ago, the comparison of rising_games' age filter: a game exactly that
@@ -139,7 +165,9 @@ export function createPollJob(dependencies: PollDependencies): JobDefinition {
   const clock = dependencies.clock ?? Date.now;
   const limits: PollLimits = {
     hotUniverses: dependencies.hotUniverses ?? config.hotUniverses,
-    tailUniversesPerRun: dependencies.tailUniversesPerRun ?? config.tailUniversesPerRun,
+    universesPerRun: dependencies.universesPerRun ?? config.universesPerRun,
+    intervalMinutes: config.intervalMinutes,
+    censusHotRefreshMinutes: config.censusHotRefreshMinutes,
     youngMaximumAgeDays: Math.max(...RADAR_CONFIG.ageOptionsDays),
     // The young games below it are active only through the young-game rule of the active set.
     quietBelowCcu: ACTIVE_SET_CONFIG.minimumCcu,
@@ -231,6 +259,9 @@ export function createPollJob(dependencies: PollDependencies): JobDefinition {
         stats: {
           active: active.length,
           hot: plan.hot.length,
+          // Established hot games that census counts, and those of them due in this run.
+          hourly: plan.hourly.length,
+          hourlyRequested: plan.hourlyRequested.length,
           candidates: plan.candidates.length,
           tail: plan.tail.length,
           // Every young tail game, quiet ones included; quietTail counts those.

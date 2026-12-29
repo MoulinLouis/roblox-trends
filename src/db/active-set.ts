@@ -7,6 +7,9 @@ export interface ActiveUniverse {
   priority: number;
   // Poll's tail lane: young or established.
   robloxCreatedAt: Date;
+  // Whether Rolimon's listed one of the game's places in the latest censuses: its CCU is then counted every 10 minutes
+  // without poll.
+  inCensus: boolean;
   // When the game's details were last stored (games.last_ccu_at, set by poll and by every promotion); null when they
   // never were. Poll reports how old they are.
   lastDetailsAt: Date | null;
@@ -29,6 +32,7 @@ export async function selectActiveUniverses(db: Database, now: Date): Promise<Ac
     universe_id: string;
     priority: number;
     roblox_created_at: Date | string;
+    in_census: boolean;
     last_details_at: Date | string | null;
     last_details_request_at: Date | string | null;
   }>(sql`
@@ -54,6 +58,7 @@ export async function selectActiveUniverses(db: Database, now: Date): Promise<Ac
         g.last_active_at,
         g.last_ccu_at,
         g.details_attempted_at,
+        c.universe_id is not null as in_census,
         greatest(
           coalesce(r.peak, 0),
           coalesce(c.ccu, 0),
@@ -70,6 +75,7 @@ export async function selectActiveUniverses(db: Database, now: Date): Promise<Ac
       universe_id,
       priority::int as priority,
       roblox_created_at,
+      in_census,
       last_ccu_at as last_details_at,
       -- greatest() ignores nulls: null only when the game was neither stored nor requested.
       greatest(last_ccu_at, details_attempted_at) as last_details_request_at
@@ -85,6 +91,7 @@ export async function selectActiveUniverses(db: Database, now: Date): Promise<Ac
     universeId: Number(row.universe_id),
     priority: Number(row.priority),
     robloxCreatedAt: new Date(row.roblox_created_at),
+    inCensus: row.in_census,
     lastDetailsAt: toDate(row.last_details_at),
     lastDetailsRequestAt: toDate(row.last_details_request_at),
   }));
