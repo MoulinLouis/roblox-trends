@@ -66,6 +66,21 @@ describe.skipIf(!hasTestDatabase)("v2 schema migrations", () => {
     expect(paused.rows).toEqual([{ paused: true }]);
   });
 
+  it("compresses the hourly aggregates game by game and place by place, so one history is read without the others", async () => {
+    const result = await database.db.execute<{ view_name: string; segmentby: string | null; orderby: string }>(sql`
+      select a.view_name, s.segmentby, s.orderby
+      from timescaledb_information.continuous_aggregates a
+      join timescaledb_information.hypertable_columnstore_settings s
+        on s.hypertable = format('%I.%I', a.materialization_hypertable_schema, a.materialization_hypertable_name)::regclass
+      where a.view_name in ('census_hourly', 'game_hourly')
+      order by a.view_name
+    `);
+    expect(result.rows).toEqual([
+      { view_name: "census_hourly", segmentby: "place_id", orderby: "bucket" },
+      { view_name: "game_hourly", segmentby: "universe_id", orderby: "bucket" },
+    ]);
+  });
+
   it("leaves free space in games pages for HOT updates", async () => {
     const result = await database.db.execute<{ options: string[] | null }>(
       sql`select reloptions as options from pg_class where oid = 'games'::regclass`,
