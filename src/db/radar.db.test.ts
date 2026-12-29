@@ -113,6 +113,30 @@ describe.skipIf(!hasTestDatabase)("rising_games", () => {
     return result.rows[0].buckets;
   }
 
+  // Runs the growth ranking in a session where auto_explain logs the plan of every statement, nested ones included.
+  async function explainedRanking(settings: Record<string, string> = {}): Promise<{ rows: RisingGame[]; plans: string[] }> {
+    const explained = createDatabase(database.url, {
+      maxConnections: 1,
+      applicationName: "radar-test",
+      settings: {
+        session_preload_libraries: "auto_explain",
+        "auto_explain.log_min_duration": "0",
+        "auto_explain.log_nested_statements": "on",
+        client_min_messages: "log",
+        ...settings,
+      },
+    });
+    const plans: string[] = [];
+    explained.pool.on("connect", (client) => client.on("notice", (notice) => {
+      if (notice.message?.includes("plan:")) plans.push(notice.message);
+    }));
+    try {
+      return { rows: await query("growth", {}, explained.db), plans };
+    } finally {
+      await explained.pool.end();
+    }
+  }
+
   // Every hour of both windows is read. 1 is an old game that dominates the market; 2 is flat; 3 quadrupled its CCU;
   // 4 is new; 5 was neither polled nor listed by Rolimon's a week ago, while census was watching.
   async function market(): Promise<void> {
@@ -265,27 +289,36 @@ describe.skipIf(!hasTestDatabase)("rising_games", () => {
     // the watermark once per row (11 s on production on 2026-10-24). auto_explain also logs nested statements' plans.
     await market();
     await refreshAggregates();
-    const explained = createDatabase(database.url, {
-      maxConnections: 1,
-      applicationName: "radar-test",
-      settings: {
-        session_preload_libraries: "auto_explain",
-        "auto_explain.log_min_duration": "0",
-        "auto_explain.log_nested_statements": "on",
-        client_min_messages: "log",
-      },
-    });
-    const plans: string[] = [];
-    explained.pool.on("connect", (client) => client.on("notice", (notice) => {
-      if (notice.message?.includes("plan:")) plans.push(notice.message);
-    }));
-    try {
-      expect(await query("growth", {}, explained.db)).toEqual(await query("growth"));
-    } finally {
-      await explained.pool.end();
-    }
+    const { rows, plans } = await explainedRanking();
+    expect(rows).toEqual(await query("growth"));
     expect(plans.some((plan) => plan.includes(" on games "))).toBe(true);
     expect(plans.filter((plan) => plan.includes("cagg_watermark"))).toEqual([]);
+  });
+
+  it("checks that census was watching a week ago without reading its whole history", async () => {
+    // The check needs one row of each of the 24 hours. Written with EXISTS, it was planned as a scan of every row
+    // census_hourly ever held: 13 million on production on 2026-12-29, 2.7 of the page's 3.3 s.
+    await market();
+    const historyDays = 60;
+    await census(888_888, historyDays * 24, 0, 100);
+    await refreshAggregates();
+    const { rows, plans } = await explainedRanking({ "auto_explain.log_analyze": "on", "auto_explain.log_format": "json" });
+    // Game 5 has no week-ago reading of its own: only the check tells it was too small for Rolimon's.
+    expect(byId(rows).get(5)).toMatchObject({ weekBaseline: "unlisted" });
+    const located = await database.db.execute<{ chunk_name: string }>(sql`
+      select c.chunk_name from timescaledb_information.chunks c
+      join timescaledb_information.continuous_aggregates a on a.materialization_hypertable_name = c.hypertable_name
+      where a.view_name = 'census_hourly'
+    `);
+    const chunks = new Set(located.rows.map((row) => row.chunk_name));
+    type PlanNode = { "Relation Name"?: string; "Actual Rows"?: number; "Actual Loops"?: number; Plans?: PlanNode[] };
+    const rowsRead = (node: PlanNode): number =>
+      (chunks.has(node["Relation Name"] ?? "") ? (node["Actual Rows"] ?? 0) * (node["Actual Loops"] ?? 0) : 0) +
+      (node.Plans ?? []).reduce((total, child) => total + rowsRead(child), 0);
+    const reads = plans.map((message) => rowsRead((JSON.parse(message.slice(message.indexOf("{"))) as { Plan: PlanNode }).Plan));
+    expect(chunks.size).toBeGreaterThan(1);
+    expect(Math.max(...reads)).toBeGreaterThan(0);
+    expect(Math.max(...reads)).toBeLessThan(historyDays * 24);
   });
 
   it("takes the freshest observation as the current CCU and never reads past as_of", async () => {
